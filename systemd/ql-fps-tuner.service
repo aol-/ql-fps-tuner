@@ -1,0 +1,14 @@
+[Unit]
+Description=Quake Live Frame-Time Telemetry & Round-by-Round FPS Optimizer
+After=ydotoold.service graphical-session.target
+Wants=ydotoold.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ql-fps-tuner daemon
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

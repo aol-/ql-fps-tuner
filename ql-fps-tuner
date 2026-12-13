@@ -1,0 +1,1037 @@
+#!/usr/bin/env python3
+"""
+Quake Live Frame-Time Telemetry & Round-by-Round Adaptive FPS Tuner (GPL-3.0-or-later)
+
+Reads real-time OpenGL swap-buffer frame deltas from libql_frametime.so's shared
+memory ring buffer, correlates them with round boundaries and combat activity in
+qconsole.log, experiments round-by-round across a fidelity ladder to find the
+highest visual tier that maintains locked 250 FPS, and optionally trims
+non-latched combat FX mid-round without vid_restart.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import mmap
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MAGIC = 0x514C4654  # "QLFT"
+VERSION = 1
+RING_SIZE = 4096
+HEADER_SIZE = 64
+SAMPLE_SIZE = 16
+SHM_SIZE = HEADER_SIZE + RING_SIZE * SAMPLE_SIZE  # 65600
+
+KEY_KPMINUS = 74
+TARGET_FPS = 250.0
+LOCK_THRESHOLD_US = 4032  # >= 248.0 FPS
+DROP_THRESHOLD_US = 4166  # < 240.0 FPS
+PASS_P1_FPS = 245.0
+PASS_LOCKED_PCT = 98.0
+MIN_ROUND_FRAMES = 1500
+CONFIRM_PASS_ROUNDS = 2
+LIVE_GUARD_WINDOW_SEC = 3.0
+LIVE_GUARD_P1_TRIGGER = 240.0
+LIVE_GUARD_COOLDOWN_SEC = 12.0
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ql-fps-tuner"
+TELEMETRY_PATH = Path(os.environ.get("QL_FPS_TELEMETRY", str(CACHE_DIR / "telemetry.bin")))
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "ql-fps-tuner"
+STATE_PATH = DATA_DIR / "state.json"
+HISTORY_PATH = DATA_DIR / "history.jsonl"
+LIVE_PATH = DATA_DIR / "live.json"
+CONTROL_PATH = DATA_DIR / "control.json"
+STEAM_CONSOLE_LOG = Path.home() / ".local/share/Steam/logs/console-linux.txt"
+YDOTOOL_BIN = shutil.which("ydotool") or "/usr/bin/ydotool"
+YDOTOOL_SOCKET = os.environ.get("YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket")
+
+LATCHED_CVARS = {
+    "r_customWidth",
+    "r_customHeight",
+    "r_picmip",
+    "r_vertexlight",
+    "r_enablePostProcess",
+    "r_enableBloom",
+    "r_enableColorCorrect",
+    "r_subdivisions",
+}
+
+
+@dataclass(frozen=True)
+class Profile:
+    id: str
+    fidelity: int
+    label: str
+    cvars: dict[str, str]
+
+
+PROFILES: list[Profile] = [
+    Profile(
+        id="T1_ultra_4k_vivid",
+        fidelity=100,
+        label="4K Vivid HDR + Full Combat FX",
+        cvars={
+            "r_customWidth": "3840",
+            "r_customHeight": "2160",
+            "r_picmip": "0",
+            "r_ext_compressed_textures": "1",
+            "r_lodbias": "-1",
+            "r_subdivisions": "4",
+            "r_vertexlight": "0",
+            "r_enablePostProcess": "1",
+            "r_enableColorCorrect": "0",
+            "r_enableBloom": "1",
+            "r_BloomPasses": "1",
+            "r_BloomIntensity": "0.38",
+            "r_BloomSceneSaturation": "1.380",
+            "r_BloomSceneIntensity": "1.14",
+            "r_intensity": "1.30",
+            "r_fastSky": "0",
+            "r_railSegmentLength": "1",
+            "cg_lightningImpact": "1",
+            "cg_shadows": "1",
+            "cg_muzzleFlash": "1",
+            "cg_draw3dIcons": "1",
+            "cg_gibs": "1",
+            "cg_smokeRadius_RL": "4",
+            "cg_smokeRadius_GL": "8",
+        },
+    ),
+    Profile(
+        id="T2_4k_vivid_clean_fx",
+        fidelity=92,
+        label="4K Vivid HDR + Clean Combat FX (Zero Restart)",
+        cvars={
+            "r_customWidth": "3840",
+            "r_customHeight": "2160",
+            "r_picmip": "0",
+            "r_ext_compressed_textures": "1",
+            "r_lodbias": "-1",
+            "r_subdivisions": "4",
+            "r_vertexlight": "0",
+            "r_enablePostProcess": "1",
+            "r_enableColorCorrect": "0",
+            "r_enableBloom": "1",
+            "r_BloomPasses": "1",
+            "r_BloomIntensity": "0.38",
+            "r_BloomSceneSaturation": "1.380",
+            "r_BloomSceneIntensity": "1.14",
+            "r_intensity": "1.30",
+            "r_fastSky": "1",
+            "r_railSegmentLength": "32",
+            "cg_lightningImpact": "0",
+            "cg_shadows": "0",
+            "cg_muzzleFlash": "1",
+            "cg_draw3dIcons": "0",
+            "cg_gibs": "0",
+            "cg_smokeRadius_RL": "0",
+            "cg_smokeRadius_GL": "0",
+        },
+    ),
+    Profile(
+        id="T3_4k_sharp_nobloom",
+        fidelity=84,
+        label="4K Vivid Color Pop (No Bloom Halo) + Clean FX",
+        cvars={
+            "r_customWidth": "3840",
+            "r_customHeight": "2160",
+            "r_picmip": "0",
+            "r_ext_compressed_textures": "1",
+            "r_lodbias": "-1",
+            "r_subdivisions": "4",
+            "r_vertexlight": "0",
+            "r_enablePostProcess": "1",
+            "r_enableColorCorrect": "0",
+            "r_enableBloom": "1",
+            "r_BloomPasses": "1",
+            "r_BloomIntensity": "0.00",
+            "r_BloomSceneSaturation": "1.480",
+            "r_BloomSceneIntensity": "1.18",
+            "r_intensity": "1.30",
+            "r_fastSky": "1",
+            "r_railSegmentLength": "32",
+            "cg_lightningImpact": "0",
+            "cg_shadows": "0",
+            "cg_muzzleFlash": "1",
+            "cg_draw3dIcons": "0",
+            "cg_gibs": "0",
+            "cg_smokeRadius_RL": "0",
+            "cg_smokeRadius_GL": "0",
+        },
+    ),
+    Profile(
+        id="T4_4k_zerocopy_hdr",
+        fidelity=78,
+        label="4K Zero-Copy Lightmaps + Clean FX",
+        cvars={
+            "r_customWidth": "3840",
+            "r_customHeight": "2160",
+            "r_picmip": "0",
+            "r_ext_compressed_textures": "1",
+            "r_lodbias": "-1",
+            "r_subdivisions": "4",
+            "r_vertexlight": "0",
+            "r_enablePostProcess": "0",
+            "r_enableColorCorrect": "0",
+            "r_enableBloom": "0",
+            "r_BloomPasses": "1",
+            "r_BloomIntensity": "0.00",
+            "r_BloomSceneSaturation": "1.000",
+            "r_BloomSceneIntensity": "1.00",
+            "r_intensity": "1.35",
+            "r_fastSky": "1",
+            "r_railSegmentLength": "32",
+            "cg_lightningImpact": "0",
+            "cg_shadows": "0",
+            "cg_muzzleFlash": "1",
+            "cg_draw3dIcons": "0",
+            "cg_gibs": "0",
+            "cg_smokeRadius_RL": "0",
+            "cg_smokeRadius_GL": "0",
+        },
+    ),
+    Profile(
+        id="T5_2k_vivid_full_hdr",
+        fidelity=76,
+        label="2K (1440p) Full Vivid HDR Bloom + Clean FX",
+        cvars={
+            "r_customWidth": "2560",
+            "r_customHeight": "1440",
+            "r_picmip": "0",
+            "r_ext_compressed_textures": "1",
+            "r_lodbias": "-1",
+            "r_subdivisions": "4",
+            "r_vertexlight": "0",
+            "r_enablePostProcess": "1",
+            "r_enableColorCorrect": "0",
+            "r_enableBloom": "1",
+            "r_BloomPasses": "1",
+            "r_BloomIntensity": "0.38",
+            "r_BloomSceneSaturation": "1.450",
+            "r_BloomSceneIntensity": "1.18",
+            "r_intensity": "1.30",
+            "r_fastSky": "1",
+            "r_railSegmentLength": "32",
+            "cg_lightningImpact": "0",
+            "cg_shadows": "0",
+            "cg_muzzleFlash": "1",
+            "cg_draw3dIcons": "0",
+            "cg_gibs": "0",
+            "cg_smokeRadius_RL": "0",
+            "cg_smokeRadius_GL": "0",
+        },
+    ),
+    Profile(
+        id="T6_4k_zerocopy_vertex",
+        fidelity=66,
+        label="4K Zero-Copy Crisp Textures + VertexLight",
+        cvars={
+            "r_customWidth": "3840",
+            "r_customHeight": "2160",
+            "r_picmip": "0",
+            "r_ext_compressed_textures": "1",
+            "r_lodbias": "-1",
+            "r_subdivisions": "4",
+            "r_vertexlight": "1",
+            "r_enablePostProcess": "0",
+            "r_enableColorCorrect": "0",
+            "r_enableBloom": "0",
+            "r_BloomPasses": "1",
+            "r_BloomIntensity": "0.00",
+            "r_BloomSceneSaturation": "1.000",
+            "r_BloomSceneIntensity": "1.00",
+            "r_intensity": "1.30",
+            "r_fastSky": "1",
+            "r_railSegmentLength": "32",
+            "cg_lightningImpact": "0",
+            "cg_shadows": "0",
+            "cg_muzzleFlash": "0",
+            "cg_draw3dIcons": "0",
+            "cg_gibs": "0",
+            "cg_smokeRadius_RL": "0",
+            "cg_smokeRadius_GL": "0",
+        },
+    ),
+    Profile(
+        id="T7_2k_comp_maxfps",
+        fidelity=52,
+        label="2K Competitive Max-FPS Baseline",
+        cvars={
+            "r_customWidth": "2560",
+            "r_customHeight": "1440",
+            "r_picmip": "1",
+            "r_ext_compressed_textures": "1",
+            "r_lodbias": "-1",
+            "r_subdivisions": "4",
+            "r_vertexlight": "1",
+            "r_enablePostProcess": "0",
+            "r_enableColorCorrect": "0",
+            "r_enableBloom": "0",
+            "r_BloomPasses": "1",
+            "r_BloomIntensity": "0.00",
+            "r_BloomSceneSaturation": "1.000",
+            "r_BloomSceneIntensity": "1.00",
+            "r_intensity": "1.25",
+            "r_fastSky": "1",
+            "r_railSegmentLength": "32",
+            "cg_lightningImpact": "0",
+            "cg_shadows": "0",
+            "cg_muzzleFlash": "0",
+            "cg_draw3dIcons": "0",
+            "cg_gibs": "0",
+            "cg_smokeRadius_RL": "0",
+            "cg_smokeRadius_GL": "0",
+        },
+    ),
+]
+PROFILE_MAP = {p.id: p for p in PROFILES}
+
+CLEAN_FX_OVERRIDE = {
+    "r_fastSky": "1",
+    "r_railSegmentLength": "32",
+    "cg_lightningImpact": "0",
+    "cg_shadows": "0",
+    "cg_draw3dIcons": "0",
+    "cg_gibs": "0",
+    "cg_smokeRadius_RL": "0",
+    "cg_smokeRadius_GL": "0",
+}
+
+COLOR_CODE_RE = re.compile(r"\^[0-9A-Za-z]")
+ROUND_END_RE = re.compile(
+    r"(?:RED|BLUE)\s+WINS\s+the\s+round!|Round\s+Draw!|Round\s+Over|Team\s+wins\s+the\s+round",
+    re.IGNORECASE,
+)
+COMBAT_RE = re.compile(r"fragged|killed|Fight!|Match in progress", re.IGNORECASE)
+MAP_RE = re.compile(r"RE_LoadWorldMap:\s*maps/([A-Za-z0-9_-]+)|Loading map\s+([A-Za-z0-9_-]+)", re.IGNORECASE)
+
+
+def discover_baseq3_dir(override: str | None = None) -> Path | None:
+    if override:
+        p = Path(override).expanduser()
+        if p.is_dir():
+            return p
+    env_dir = os.environ.get("QL_BASEQ3_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir).expanduser()
+        if p.is_dir():
+            return p
+    candidates = sorted(glob.glob(str(Path.home() / ".local/share/Steam/steamapps/common/Quake Live/*/baseq3")))
+    for c in candidates:
+        p = Path(c)
+        if p.is_dir():
+            return p
+    return None
+
+
+def is_quakelive_running() -> bool:
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry.name}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                    if f.read().strip() == "quakelive_steam":
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+def is_quakelive_focused() -> bool:
+    """Detect Quake Live focus via Steam console log (Wayland/XWayland safe) with xprop fallback."""
+    if STEAM_CONSOLE_LOG.is_file():
+        try:
+            size = STEAM_CONSOLE_LOG.stat().st_size
+            with open(STEAM_CONSOLE_LOG, "rb") as f:
+                if size > 65536:
+                    f.seek(size - 65536)
+                tail = f.read().decode("utf-8", errors="ignore")
+            last_title = None
+            for line in tail.splitlines():
+                if "Window title set to" in line:
+                    idx = line.find("Window title set to")
+                    last_title = line[idx + len("Window title set to") :].strip()
+            if last_title is not None:
+                return last_title == "Quake Live"
+        except OSError:
+            pass
+    try:
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0")
+        res = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True, text=True, timeout=0.4, env=env)
+        if res.returncode == 0:
+            m = re.search(r"0x[0-9a-fA-F]+", res.stdout)
+            if m and int(m.group(0), 16) != 0:
+                win = subprocess.run(
+                    ["xprop", "-id", m.group(0), "WM_CLASS", "_NET_WM_STATE"],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.4,
+                    env=env,
+                )
+                return "steam_app_282440" in win.stdout and "_NET_WM_STATE_FOCUSED" in win.stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return False
+
+
+def compute_metrics(dt_list: list[int]) -> dict[str, Any]:
+    n = len(dt_list)
+    if n == 0:
+        return {
+            "frames": 0,
+            "avg_fps": 0.0,
+            "p1_low_fps": 0.0,
+            "p01_low_fps": 0.0,
+            "pct_locked": 0.0,
+            "drop_frames": 0,
+            "mean_dt_ms": 0.0,
+        }
+    total_us = sum(dt_list)
+    avg_fps = (n * 1_000_000.0) / total_us if total_us > 0 else 0.0
+    sorted_dt = sorted(dt_list)
+    p99_dt = sorted_dt[min(n - 1, int(0.99 * (n - 1)))]
+    p999_dt = sorted_dt[min(n - 1, int(0.999 * (n - 1)))]
+    locked = sum(1 for dt in dt_list if dt <= LOCK_THRESHOLD_US)
+    drops = sum(1 for dt in dt_list if dt > DROP_THRESHOLD_US)
+    return {
+        "frames": n,
+        "avg_fps": round(avg_fps, 2),
+        "p1_low_fps": round(1_000_000.0 / p99_dt, 2) if p99_dt > 0 else 0.0,
+        "p01_low_fps": round(1_000_000.0 / p999_dt, 2) if p999_dt > 0 else 0.0,
+        "pct_locked": round((locked * 100.0) / n, 2),
+        "drop_frames": drops,
+        "mean_dt_ms": round((total_us / n) / 1000.0, 3),
+    }
+
+
+def sample_nvidia_gpu() -> tuple[float | None, float | None, float | None]:
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.encoder,power.draw", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None, None, None
+        parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) < 3:
+            return None, None, None
+        return float(parts[0]), float(parts[1]), float(parts[2])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, None, None
+
+
+class TelemetryReader:
+    """Non-blocking reader for libql_frametime.so's shared mmap ring buffer."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fd: int | None = None
+        self._mm: mmap.mmap | None = None
+        self.last_idx: int = 0
+        self.last_pid: int = 0
+        self.backend_mask: int = 0
+        self.last_sample_ts_ns: int = 0
+
+    def close(self) -> None:
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+    def _ensure_open(self) -> bool:
+        if self._mm is not None:
+            return True
+        if not self.path.is_file():
+            return False
+        try:
+            if self.path.stat().st_size < SHM_SIZE:
+                return False
+            fd = os.open(str(self.path), os.O_RDONLY)
+            mm = mmap.mmap(fd, SHM_SIZE, access=mmap.ACCESS_READ)
+            self._fd = fd
+            self._mm = mm
+            return True
+        except OSError:
+            return False
+
+    def poll_frames(self) -> tuple[list[tuple[int, int]], dict[str, Any]]:
+        """Returns ([(ts_ns, dt_us), ...], info_dict)."""
+        if not self._ensure_open() or self._mm is None:
+            return [], {"connected": False, "pid": 0, "backend": "none"}
+
+        hdr_bytes = self._mm[:HEADER_SIZE]
+        magic, ver, pid, bmask, write_idx, _start_ns, _last_ns, rsize = struct.unpack("<IIIIQQQI", hdr_bytes[:44])
+        if magic != MAGIC or ver != VERSION or rsize != RING_SIZE:
+            return [], {"connected": False, "pid": 0, "backend": "invalid"}
+
+        if pid != self.last_pid or write_idx < self.last_idx:
+            self.last_pid = pid
+            self.last_idx = max(0, write_idx - 1)
+        if write_idx - self.last_idx > RING_SIZE:
+            self.last_idx = write_idx - RING_SIZE
+
+        self.backend_mask = bmask
+        frames: list[tuple[int, int]] = []
+        for idx in range(self.last_idx, write_idx):
+            off = HEADER_SIZE + (idx % RING_SIZE) * SAMPLE_SIZE
+            ts_ns, dt_us, _bk = struct.unpack("<QII", self._mm[off : off + SAMPLE_SIZE])
+            self.last_sample_ts_ns = ts_ns
+            if 500 <= dt_us <= 50000:
+                frames.append((ts_ns, dt_us))
+        self.last_idx = write_idx
+
+        backends = []
+        if bmask & 1:
+            backends.append("GLX")
+        if bmask & 2:
+            backends.append("EGL")
+        if bmask & 4:
+            backends.append("EGL_DAMAGE")
+        return frames, {
+            "connected": True,
+            "pid": pid,
+            "backend": "+".join(backends) if backends else "waiting",
+            "write_idx": write_idx,
+        }
+
+
+class ConsoleLogTailer:
+    """Tails Quake Live baseq3/qconsole.log for map loads, combat, and round ends."""
+
+    def __init__(self, log_path: Path) -> None:
+        self.log_path = log_path
+        self._offset: int | None = None
+        self._buf: str = ""
+
+    def poll_events(self) -> list[dict[str, str]]:
+        if not self.log_path.is_file():
+            self._offset = None
+            return []
+        try:
+            size = self.log_path.stat().st_size
+            if self._offset is None:
+                self._offset = size
+                return []
+            if size < self._offset:
+                self._offset = 0
+                self._buf = ""
+            if size == self._offset:
+                return []
+            with open(self.log_path, "rb") as f:
+                f.seek(self._offset)
+                chunk = f.read(size - self._offset)
+            self._offset = size
+        except OSError:
+            return []
+
+        text = self._buf + chunk.decode("utf-8", errors="ignore")
+        lines = text.splitlines(keepends=True)
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            self._buf = lines.pop()
+        else:
+            self._buf = ""
+
+        events: list[dict[str, str]] = []
+        for raw in lines:
+            clean = COLOR_CODE_RE.sub("", raw).strip()
+            if not clean:
+                continue
+            m_map = MAP_RE.search(clean)
+            if m_map:
+                map_name = m_map.group(1) or m_map.group(2)
+                events.append({"type": "map", "value": map_name})
+            if ROUND_END_RE.search(clean):
+                events.append({"type": "round_end", "value": clean})
+            elif COMBAT_RE.search(clean):
+                events.append({"type": "combat", "value": clean})
+        return events
+
+
+def write_json_atomic(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json_safe(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def needs_vid_restart(prev_profile: Profile | None, next_profile: Profile) -> bool:
+    if prev_profile is None:
+        return False
+    for cvar in LATCHED_CVARS:
+        if prev_profile.cvars.get(cvar) != next_profile.cvars.get(cvar):
+            return True
+    return False
+
+
+def write_apply_cfg(
+    baseq3_dir: Path,
+    cvars: dict[str, str],
+    banner: str,
+    restart: bool,
+) -> Path:
+    cfg_path = baseq3_dir / "ql_tuner_apply.cfg"
+    tmp_path = baseq3_dir / ".ql_tuner_apply.cfg.tmp"
+    lines = ["// Generated by ql-fps-tuner — safe to overwrite"]
+    for k, v in cvars.items():
+        lines.append(f'seta {k} "{v}"')
+    lines.append(f"print {banner}")
+    if restart:
+        lines.append("vid_restart")
+    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, cfg_path)
+    return cfg_path
+
+
+def trigger_kp_minus(hold_ms: int = 45) -> bool:
+    env = dict(os.environ, YDOTOOL_SOCKET=YDOTOOL_SOCKET)
+    cmd = [YDOTOOL_BIN, "key", "-d", str(hold_ms), f"{KEY_KPMINUS}:1", f"{KEY_KPMINUS}:0"]
+    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    return res.returncode == 0
+
+
+def default_state() -> dict[str, Any]:
+    return {
+        "mode": "explore",
+        "active_profile": PROFILES[0].id,
+        "recommended_profile": None,
+        "round_counter": 0,
+        "live_guard_enabled": True,
+        "stats": {},
+    }
+
+
+def append_history(record: dict[str, Any]) -> None:
+    HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def update_profile_stats(state: dict[str, Any], rec: dict[str, Any]) -> None:
+    stats = state.setdefault("stats", {})
+    pid = rec["profile"]
+    entry = stats.setdefault(
+        pid,
+        {"rounds": 0, "passes": 0, "fails": 0, "avg_fps_sum": 0.0, "p1_low_sum": 0.0, "p01_low_sum": 0.0, "locked_sum": 0.0},
+    )
+    entry["rounds"] += 1
+    if rec["passed"]:
+        entry["passes"] += 1
+    else:
+        entry["fails"] += 1
+    entry["avg_fps_sum"] += rec["avg_fps"]
+    entry["p1_low_sum"] += rec["p1_low_fps"]
+    entry["p01_low_sum"] += rec["p01_low_fps"]
+    entry["locked_sum"] += rec["pct_locked"]
+    entry["last_round"] = rec
+
+
+def choose_next_profile(state: dict[str, Any], just_passed: bool) -> tuple[str, str]:
+    """Returns (next_profile_id, next_mode)."""
+    cur_id = state["active_profile"]
+    stats = state.get("stats", {})
+    cur_stat = stats.get(cur_id, {})
+
+    if just_passed:
+        if cur_stat.get("passes", 0) >= CONFIRM_PASS_ROUNDS:
+            state["recommended_profile"] = cur_id
+            return cur_id, "lock"
+        return cur_id, "explore"
+
+    # Failed: advance to highest-fidelity tier not yet failing
+    cur_idx = next((i for i, p in enumerate(PROFILES) if p.id == cur_id), 0)
+    for p in PROFILES[cur_idx + 1 :]:
+        st = stats.get(p.id, {})
+        if st.get("fails", 0) == 0:
+            return p.id, "explore"
+
+    # All tiers tried; lock onto best passing tier or lowest tier
+    passing = [p.id for p in PROFILES if stats.get(p.id, {}).get("passes", 0) > 0]
+    best = passing[0] if passing else PROFILES[-1].id
+    state["recommended_profile"] = best
+    return best, "lock"
+
+
+def run_daemon(args: argparse.Namespace) -> int:
+    running = True
+
+    def _sig(_s, _f):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+
+    baseq3_dir = discover_baseq3_dir(args.baseq3_dir)
+    if baseq3_dir is None:
+        print("[-] Could not find Quake Live baseq3 directory. Set --baseq3-dir or QL_BASEQ3_DIR.", file=sys.stderr)
+        return 2
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    state = read_json_safe(STATE_PATH, default_state())
+    if state.get("active_profile") not in PROFILE_MAP:
+        state["active_profile"] = PROFILES[0].id
+    write_json_atomic(STATE_PATH, state)
+
+    reader = TelemetryReader(TELEMETRY_PATH)
+    tailer = ConsoleLogTailer(baseq3_dir / "qconsole.log")
+
+    round_dt: list[int] = []
+    rolling_window: deque[tuple[float, int]] = deque(maxlen=1500)
+    gpu_sm_samples: list[float] = []
+    gpu_w_samples: list[float] = []
+    gpu_enc_samples: list[float] = []
+    combat_seen = False
+    current_map = "unknown"
+    pending_apply: tuple[str, str, bool] | None = None
+    last_gpu_poll = 0.0
+    last_live_write = 0.0
+    last_guard_time = 0.0
+    last_apply_time = 0.0
+
+    print(f"[*] ql-fps-tuner daemon started | baseq3={baseq3_dir} | telemetry={TELEMETRY_PATH} | mode={state['mode']} profile={state['active_profile']}", flush=True)
+
+    try:
+        while running:
+            # Handle external control commands (`ql-fps-tuner mode ...`)
+            if CONTROL_PATH.is_file():
+                cmd = read_json_safe(CONTROL_PATH, {})
+                try:
+                    CONTROL_PATH.unlink()
+                except OSError:
+                    pass
+                action = cmd.get("action")
+                if action == "reset":
+                    state = default_state()
+                    write_json_atomic(STATE_PATH, state)
+                    round_dt.clear()
+                    pending_apply = (PROFILES[0].id, "^7[QL-FPS] ^3Reset -> ^2T1_ultra_4k_vivid", True)
+                    print("[*] State reset to T1 explore mode.", flush=True)
+                elif action in ("explore", "monitor", "lock"):
+                    state["mode"] = action
+                    target_pid = cmd.get("profile")
+                    if target_pid and target_pid in PROFILE_MAP:
+                        prev_prof = PROFILE_MAP.get(state["active_profile"])
+                        next_prof = PROFILE_MAP[target_pid]
+                        state["active_profile"] = target_pid
+                        if action == "lock":
+                            state["recommended_profile"] = target_pid
+                        pending_apply = (
+                            target_pid,
+                            f"^7[QL-FPS] ^3{action.upper()} -> ^2{target_pid}",
+                            needs_vid_restart(prev_prof, next_prof),
+                        )
+                    write_json_atomic(STATE_PATH, state)
+                    print(f"[*] Mode updated: mode={state['mode']} profile={state['active_profile']}", flush=True)
+
+            ql_running = is_quakelive_running()
+            now_mono = time.monotonic()
+
+            frames, tinfo = reader.poll_frames()
+            if frames:
+                for _ts_ns, dt_us in frames:
+                    round_dt.append(dt_us)
+                    rolling_window.append((now_mono, dt_us))
+                # Prune rolling 3s window
+                cutoff = now_mono - LIVE_GUARD_WINDOW_SEC
+                while rolling_window and rolling_window[0][0] < cutoff:
+                    rolling_window.popleft()
+
+            # Sample GPU periodically while game is running
+            if ql_running and (now_mono - last_gpu_poll) >= 2.0:
+                last_gpu_poll = now_mono
+                sm, enc, pwr = sample_nvidia_gpu()
+                if sm is not None:
+                    gpu_sm_samples.append(sm)
+                if enc is not None:
+                    gpu_enc_samples.append(enc)
+                if pwr is not None:
+                    gpu_w_samples.append(pwr)
+
+            # Parse qconsole.log events
+            for ev in tailer.poll_events():
+                if ev["type"] == "map":
+                    current_map = ev["value"]
+                    round_dt.clear()
+                    gpu_sm_samples.clear()
+                    gpu_w_samples.clear()
+                    gpu_enc_samples.clear()
+                    combat_seen = False
+                    print(f"[{time.strftime('%H:%M:%S')}] Map loaded: {current_map}", flush=True)
+                elif ev["type"] == "combat":
+                    combat_seen = True
+                elif ev["type"] == "round_end":
+                    if len(round_dt) >= MIN_ROUND_FRAMES:
+                        m = compute_metrics(round_dt)
+                        passed = (m["p1_low_fps"] >= PASS_P1_FPS) and (m["pct_locked"] >= PASS_LOCKED_PCT)
+                        state["round_counter"] = state.get("round_counter", 0) + 1
+                        rec = {
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            "round": state["round_counter"],
+                            "map": current_map,
+                            "profile": state["active_profile"],
+                            "mode": state["mode"],
+                            "combat_seen": combat_seen,
+                            "passed": passed,
+                            "gpu_sm_avg": round(sum(gpu_sm_samples) / len(gpu_sm_samples), 1) if gpu_sm_samples else None,
+                            "gpu_w_avg": round(sum(gpu_w_samples) / len(gpu_w_samples), 1) if gpu_w_samples else None,
+                            **m,
+                        }
+                        append_history(rec)
+                        update_profile_stats(state, rec)
+
+                        print(
+                            f"[{time.strftime('%H:%M:%S')}] Round #{rec['round']} ({current_map}) [{rec['profile']}]: "
+                            f"avg={rec['avg_fps']} 1%low={rec['p1_low_fps']} 0.1%low={rec['p01_low_fps']} "
+                            f"locked={rec['pct_locked']}% drops={rec['drop_frames']} -> {'PASS' if passed else 'FAIL'}",
+                            flush=True,
+                        )
+
+                        if state["mode"] == "explore":
+                            prev_prof = PROFILE_MAP[state["active_profile"]]
+                            next_id, next_mode = choose_next_profile(state, passed)
+                            next_prof = PROFILE_MAP[next_id]
+                            state["active_profile"] = next_id
+                            state["mode"] = next_mode
+                            if next_id != prev_prof.id:
+                                restart = needs_vid_restart(prev_prof, next_prof)
+                                tag = "LOCKED" if next_mode == "lock" else "NEXT"
+                                banner = (
+                                    f"^7[QL-FPS] ^3R{rec['round']} ^7{prev_prof.id} "
+                                    f"1%low={rec['p1_low_fps']} ({rec['pct_locked']}%@250) | "
+                                    f"^2{tag}: {next_id}"
+                                )
+                                pending_apply = (next_id, banner, restart)
+                            elif next_mode == "lock":
+                                banner = (
+                                    f"^7[QL-FPS] ^2OPTIMAL LOCKED: {next_id} ^7"
+                                    f"(1%low={rec['p1_low_fps']} | {rec['pct_locked']}%@250)"
+                                )
+                                pending_apply = (next_id, banner, False)
+                        write_json_atomic(STATE_PATH, state)
+                    else:
+                        print(f"[{time.strftime('%H:%M:%S')}] Round end skipped (frames={len(round_dt)} < {MIN_ROUND_FRAMES})", flush=True)
+
+                    round_dt.clear()
+                    gpu_sm_samples.clear()
+                    gpu_w_samples.clear()
+                    gpu_enc_samples.clear()
+                    combat_seen = False
+
+            # Live mid-round guard (zero-vid_restart FX trim in lock mode if combat dips < 240 FPS)
+            if (
+                state.get("mode") == "lock"
+                and state.get("live_guard_enabled", True)
+                and state.get("active_profile") == "T1_ultra_4k_vivid"
+                and ql_running
+                and combat_seen
+                and len(rolling_window) >= 350
+                and (now_mono - last_guard_time) >= LIVE_GUARD_COOLDOWN_SEC
+            ):
+                win_metrics = compute_metrics([dt for _, dt in rolling_window])
+                if win_metrics["p1_low_fps"] < LIVE_GUARD_P1_TRIGGER:
+                    last_guard_time = now_mono
+                    state["active_profile"] = "T2_4k_vivid_clean_fx"
+                    write_json_atomic(STATE_PATH, state)
+                    pending_apply = (
+                        "T2_4k_vivid_clean_fx",
+                        f"^7[QL-FPS] ^1Live Guard ({win_metrics['p1_low_fps']} 1%low) -> ^2Clean FX",
+                        False,
+                    )
+                    print(f"[{time.strftime('%H:%M:%S')}] Live Guard triggered: {win_metrics}", flush=True)
+
+            # Dispatch pending apply cfg if game is running & focused
+            if pending_apply is not None and ql_running and (now_mono - last_apply_time) >= 1.5:
+                if is_quakelive_focused():
+                    target_id, banner, restart = pending_apply
+                    prof = PROFILE_MAP[target_id]
+                    write_apply_cfg(baseq3_dir, prof.cvars, banner, restart)
+                    if trigger_kp_minus():
+                        last_apply_time = now_mono
+                        pending_apply = None
+                        if restart:
+                            round_dt.clear()
+                        print(f"[{time.strftime('%H:%M:%S')}] Applied {target_id} (vid_restart={restart}) via KP_MINUS", flush=True)
+
+            # Write live telemetry snapshot every 1s
+            if (now_mono - last_live_write) >= 1.0:
+                last_live_write = now_mono
+                win_m = compute_metrics([dt for _, dt in rolling_window])
+                rnd_m = compute_metrics(round_dt)
+                write_json_atomic(
+                    LIVE_PATH,
+                    {
+                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                        "game_running": ql_running,
+                        "game_focused": is_quakelive_focused() if ql_running else False,
+                        "telemetry": tinfo,
+                        "mode": state["mode"],
+                        "active_profile": state["active_profile"],
+                        "recommended_profile": state.get("recommended_profile"),
+                        "map": current_map,
+                        "combat_seen": combat_seen,
+                        "window_3s": win_m,
+                        "current_round": rnd_m,
+                        "gpu_sm_latest": gpu_sm_samples[-1] if gpu_sm_samples else None,
+                        "gpu_w_latest": gpu_w_samples[-1] if gpu_w_samples else None,
+                        "pending_apply": pending_apply[0] if pending_apply else None,
+                    },
+                )
+
+            time.sleep(0.1 if ql_running else 1.5)
+    finally:
+        reader.close()
+    return 0
+
+
+def cmd_status() -> int:
+    live = read_json_safe(LIVE_PATH, {})
+    state = read_json_safe(STATE_PATH, default_state())
+    if not live:
+        print("ql-fps-tuner has no live snapshot yet (start ql-fps-tuner.service).")
+        return 1
+    t = live.get("telemetry", {})
+    w = live.get("window_3s", {})
+    r = live.get("current_round", {})
+    print(f"Service Mode   : {state.get('mode')} | Active Profile: {state.get('active_profile')}")
+    if state.get("recommended_profile"):
+        print(f"Optimal Locked : {state['recommended_profile']}")
+    print(f"Quake Live     : {'RUNNING' if live.get('game_running') else 'STOPPED'} (focused={live.get('game_focused')}) | Map: {live.get('map')}")
+    print(f"OpenGL Shim    : {'CONNECTED' if t.get('connected') else 'NOT ATTACHED'} (pid={t.get('pid')}, backend={t.get('backend')})")
+    print(
+        f"Live 3s Window : avg={w.get('avg_fps', 0):.1f} FPS | 1%low={w.get('p1_low_fps', 0):.1f} | "
+        f"0.1%low={w.get('p01_low_fps', 0):.1f} | @250={w.get('pct_locked', 0):.1f}% | drops={w.get('drop_frames', 0)}"
+    )
+    print(
+        f"Current Round  : frames={r.get('frames', 0)} | avg={r.get('avg_fps', 0):.1f} | "
+        f"1%low={r.get('p1_low_fps', 0):.1f} | @250={r.get('pct_locked', 0):.1f}% | combat={live.get('combat_seen')}"
+    )
+    if live.get("gpu_sm_latest") is not None:
+        print(f"GPU Load       : {live['gpu_sm_latest']:.0f}% SM | {live.get('gpu_w_latest', 0):.0f} W")
+    if live.get("pending_apply"):
+        print(f"Pending Apply  : {live['pending_apply']} (waiting for QL window focus)")
+    return 0
+
+
+def cmd_report() -> int:
+    state = read_json_safe(STATE_PATH, default_state())
+    stats = state.get("stats", {})
+    if not stats:
+        print("No completed rounds recorded yet.")
+        return 0
+    rec_id = state.get("recommended_profile")
+    print(f"{'PROFILE':24s} {'FID':>3s} {'RNDS':>4s} {'PASS':>4s} {'AVG FPS':>8s} {'1% LOW':>8s} {'0.1% LOW':>8s} {'@250%':>7s} {'VERDICT'}")
+    print("-" * 82)
+    for p in PROFILES:
+        st = stats.get(p.id)
+        if not st or st["rounds"] == 0:
+            print(f"{p.id:24s} {p.fidelity:3d} {0:4d} {0:4d} {'-':>8s} {'-':>8s} {'-':>8s} {'-':>7s} UNTESTED")
+            continue
+        rnds = st["rounds"]
+        avg_fps = st["avg_fps_sum"] / rnds
+        p1 = st["p1_low_sum"] / rnds
+        p01 = st["p01_low_sum"] / rnds
+        lck = st["locked_sum"] / rnds
+        if p.id == rec_id:
+            verdict = "OPTIMAL (LOCKED)"
+        elif st["passes"] > 0 and st["fails"] == 0:
+            verdict = "PASS"
+        elif st["passes"] > 0:
+            verdict = "MIXED"
+        else:
+            verdict = "FAIL"
+        print(f"{p.id:24s} {p.fidelity:3d} {rnds:4d} {st['passes']:4d} {avg_fps:8.1f} {p1:8.1f} {p01:8.1f} {lck:6.1f}% {verdict}")
+    return 0
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    if args.mode_name == "lock" and args.profile and args.profile not in PROFILE_MAP:
+        print(f"Unknown profile '{args.profile}'. Valid profiles: {', '.join(PROFILE_MAP)}", file=sys.stderr)
+        return 2
+    payload = {"action": args.mode_name, "profile": args.profile, "ts": time.time()}
+    write_json_atomic(CONTROL_PATH, payload)
+    print(f"Sent control command: {args.mode_name}" + (f" ({args.profile})" if args.profile else ""))
+    return 0
+
+
+def cmd_profiles() -> int:
+    for p in PROFILES:
+        c = p.cvars
+        print(
+            f"{p.id:24s} | fidelity={p.fidelity:3d} | {c['r_customWidth']}x{c['r_customHeight']} "
+            f"picmip={c['r_picmip']} vlight={c['r_vertexlight']} pp={c['r_enablePostProcess']} "
+            f"bloom={c['r_BloomIntensity']} | {p.label}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Quake Live live OpenGL frame-time telemetry & round-by-round FPS tuner.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_daemon = sub.add_parser("daemon", help="Run background telemetry and round-by-round tuning daemon")
+    p_daemon.add_argument("--baseq3-dir", default=None, help="Path to Quake Live baseq3 directory")
+
+    sub.add_parser("status", help="Show live FPS, 1%% low, and current round telemetry")
+    sub.add_parser("report", help="Print ranked comparison table across tested profiles")
+
+    p_mode = sub.add_parser("mode", help="Switch tuner mode (explore, monitor, lock, reset)")
+    p_mode.add_argument("mode_name", choices=["explore", "monitor", "lock", "reset"])
+    p_mode.add_argument("profile", nargs="?", default=None, help="Optional profile ID when locking/exploring")
+
+    sub.add_parser("profiles", help="List available fidelity tiers and their cvars")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.command == "daemon":
+        return run_daemon(args)
+    if args.command == "status":
+        return cmd_status()
+    if args.command == "report":
+        return cmd_report()
+    if args.command == "mode":
+        return cmd_mode(args)
+    if args.command == "profiles":
+        return cmd_profiles()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

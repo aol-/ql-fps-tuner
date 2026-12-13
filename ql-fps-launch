@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}"
+TELEM_DIR="${CACHE_BASE}/ql-fps-tuner"
+mkdir -p "$TELEM_DIR"
+export QL_FPS_TELEMETRY="${QL_FPS_TELEMETRY:-$TELEM_DIR/telemetry.bin}"
+
+LIB_ROOT="${QL_FPS_LIBDIR:-$HOME/.local/lib/ql-fps-tuner}"
+PRELOAD_LIST=""
+for so in "$LIB_ROOT/lib32/libql_frametime.so" "$LIB_ROOT/lib64/libql_frametime.so"; do
+    if [[ -f "$so" ]]; then
+        PRELOAD_LIST="${PRELOAD_LIST:+$PRELOAD_LIST:}$so"
+    fi
+done
+
+if [[ -n "$PRELOAD_LIST" ]]; then
+    export LD_PRELOAD="${PRELOAD_LIST}${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+
+exec "$@"
