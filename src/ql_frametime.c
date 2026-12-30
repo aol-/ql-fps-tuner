@@ -15,36 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define QLFT_MAGIC 0x514C4654u /* "QLFT" */
-#define QLFT_VERSION 1u
-#define QLFT_RING_SIZE 4096u
-
-#define QLFT_BACKEND_GLX 1u
-#define QLFT_BACKEND_EGL 2u
-#define QLFT_BACKEND_EGL_DAMAGE 4u
-
-typedef struct {
-    uint64_t ts_ns;
-    uint32_t dt_us;
-    uint32_t backend;
-} qlft_sample_t;
-
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t pid;
-    uint32_t backend_mask;
-    _Atomic uint64_t write_idx;
-    uint64_t start_ts_ns;
-    uint64_t last_ts_ns;
-    uint32_t ring_size;
-    uint32_t reserved[5];
-    qlft_sample_t samples[QLFT_RING_SIZE];
-} qlft_shm_t;
-
-_Static_assert(sizeof(qlft_sample_t) == 16, "qlft_sample_t must be 16 bytes");
-_Static_assert(offsetof(qlft_shm_t, samples) == 64, "qlft_shm_t header must be 64 bytes");
-_Static_assert(sizeof(qlft_shm_t) == 65600, "qlft_shm_t must be 65600 bytes");
+#include "ql_frametime.h"
 
 typedef void (*fn_glXSwapBuffers)(void *dpy, unsigned long drawable);
 typedef unsigned int (*fn_eglSwapBuffers)(void *dpy, void *surface);
@@ -136,13 +107,15 @@ static void init_shm_once(void) {
 
     qlft_shm_t *shm = (qlft_shm_t *)mapped;
     memset(shm, 0, sizeof(qlft_shm_t));
-    shm->magic = QLFT_MAGIC;
     shm->version = QLFT_VERSION;
     shm->pid = (uint32_t)getpid();
     shm->ring_size = QLFT_RING_SIZE;
     shm->start_ts_ns = now_monotonic_ns();
     shm->last_ts_ns = 0;
     atomic_store_explicit(&shm->write_idx, 0, memory_order_release);
+    /* Publish magic after all header fields are initialized so concurrent readers never see half-initialized metadata. */
+    atomic_thread_fence(memory_order_release);
+    shm->magic = QLFT_MAGIC;
     g_shm = shm;
 }
 

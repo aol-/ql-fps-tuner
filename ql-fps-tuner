@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
+import math
 import mmap
 import os
 import re
@@ -28,12 +30,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+APP_VERSION = "1.2.0"
 MAGIC = 0x514C4654  # "QLFT"
 VERSION = 1
 RING_SIZE = 4096
 HEADER_SIZE = 64
 SAMPLE_SIZE = 16
 SHM_SIZE = HEADER_SIZE + RING_SIZE * SAMPLE_SIZE  # 65600
+
+FRAMETIME_BUCKETS_US: list[tuple[str, float, float | None, int | None]] = [
+    ("<=4.00ms", 0.0, 4.0, 4000),
+    ("4.00-4.25ms", 4.0, 4.25, 4250),
+    ("4.25-5.00ms", 4.25, 5.0, 5000),
+    ("5.00-6.67ms", 5.0, 6.67, 6670),
+    ("6.67-8.33ms", 6.67, 8.33, 8330),
+    ("8.33-16.67ms", 8.33, 16.67, 16670),
+    (">16.67ms", 16.67, None, None),
+]
+
+JITTER_BUCKETS_US: list[tuple[str, float, float | None, int | None]] = [
+    ("<=0.10ms", 0.0, 0.10, 100),
+    ("0.10-0.25ms", 0.10, 0.25, 250),
+    ("0.25-0.50ms", 0.25, 0.50, 500),
+    ("0.50-1.00ms", 0.50, 1.00, 1000),
+    ("1.00-2.00ms", 1.00, 2.00, 2000),
+    (">2.00ms", 2.00, None, None),
+]
+
+MANAGED_CFG_BEGIN = "// >>> ql-fps-tuner BEGIN >>>"
+MANAGED_CFG_END = "// <<< ql-fps-tuner END <<<"
+CVAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 KEY_KPMINUS = 74
 TARGET_FPS = 250.0
@@ -377,6 +403,31 @@ def is_quakelive_focused() -> bool:
     return False
 
 
+def _build_histogram(values_us: list[int], buckets: list[tuple[str, float, float | None, int | None]]) -> list[dict[str, Any]]:
+    counts = [0] * len(buckets)
+    for v in values_us:
+        placed = False
+        for idx, (_label, _lo, _hi, upper_us) in enumerate(buckets):
+            if upper_us is None or v <= upper_us:
+                counts[idx] += 1
+                placed = True
+                break
+        if not placed:
+            counts[-1] += 1
+    total = len(values_us)
+    out = []
+    for (label, lo_ms, hi_ms, _upper), cnt in zip(buckets, counts):
+        pct = round((cnt * 100.0) / total, 2) if total > 0 else 0.0
+        out.append({
+            "bucket": label,
+            "min_ms": lo_ms,
+            "max_ms": hi_ms,
+            "count": cnt,
+            "pct": pct,
+        })
+    return out
+
+
 def compute_metrics(dt_list: list[int]) -> dict[str, Any]:
     n = len(dt_list)
     if n == 0:
@@ -386,20 +437,54 @@ def compute_metrics(dt_list: list[int]) -> dict[str, Any]:
             "p1_low_fps": 0.0,
             "raw_p1_low_fps": 0.0,
             "p01_low_fps": 0.0,
+            "raw_p01_low_fps": 0.0,
             "pct_locked": 0.0,
             "drop_frames": 0,
             "mean_dt_ms": 0.0,
+            "min_dt_ms": 0.0,
+            "p50_dt_ms": 0.0,
+            "p95_dt_ms": 0.0,
+            "p99_dt_ms": 0.0,
+            "p999_dt_ms": 0.0,
+            "max_dt_ms": 0.0,
+            "p1_low_dt_ms": 0.0,
+            "p01_low_dt_ms": 0.0,
+            "dt_stddev_ms": 0.0,
+            "jitter_mean_ms": 0.0,
+            "jitter_p95_ms": 0.0,
+            "jitter_p99_ms": 0.0,
+            "jitter_max_ms": 0.0,
+            "frametime_histogram_ms": _build_histogram([], FRAMETIME_BUCKETS_US),
+            "jitter_histogram_ms": _build_histogram([], JITTER_BUCKETS_US),
         }
     total_us = sum(dt_list)
+    mean_us = total_us / n
     avg_fps = (n * 1_000_000.0) / total_us if total_us > 0 else 0.0
     sorted_raw = sorted(dt_list)
+    raw_p50 = sorted_raw[min(n - 1, int(0.50 * (n - 1)))]
+    raw_p95 = sorted_raw[min(n - 1, int(0.95 * (n - 1)))]
     raw_p99 = sorted_raw[min(n - 1, int(0.99 * (n - 1)))]
+    raw_p999 = sorted_raw[min(n - 1, int(0.999 * (n - 1)))]
+    variance_us2 = sum((dt - mean_us) ** 2 for dt in dt_list) / n
+    dt_stddev_ms = math.sqrt(variance_us2) / 1000.0
 
     # 2-frame pair average filters symmetric 240Hz/250fps beat jitter (e.g. 4180 + 3820 = 8000us)
     if n >= 2:
         pair_dt = [(dt_list[i] + dt_list[i + 1]) // 2 for i in range(n - 1)]
+        jitter_us = [abs(dt_list[i + 1] - dt_list[i]) for i in range(n - 1)]
+        sorted_jit = sorted(jitter_us)
+        nj = len(sorted_jit)
+        jitter_mean_ms = (sum(jitter_us) / nj) / 1000.0
+        jitter_p95_ms = sorted_jit[min(nj - 1, int(0.95 * (nj - 1)))] / 1000.0
+        jitter_p99_ms = sorted_jit[min(nj - 1, int(0.99 * (nj - 1)))] / 1000.0
+        jitter_max_ms = sorted_jit[-1] / 1000.0
     else:
         pair_dt = dt_list
+        jitter_us = []
+        jitter_mean_ms = 0.0
+        jitter_p95_ms = 0.0
+        jitter_p99_ms = 0.0
+        jitter_max_ms = 0.0
     locked = sum(1 for dt in pair_dt if dt <= LOCK_THRESHOLD_US)
 
     # 4-frame (~16ms) rolling mean gives jitter-filtered sustained 1% / 0.1% lows
@@ -411,7 +496,7 @@ def compute_metrics(dt_list: list[int]) -> dict[str, Any]:
         p999_dt = sorted_w4[min(nw - 1, int(0.999 * (nw - 1)))]
     else:
         p99_dt = raw_p99
-        p999_dt = sorted_raw[min(n - 1, int(0.999 * (n - 1)))]
+        p999_dt = raw_p999
 
     drops = sum(1 for dt in pair_dt if dt > DROP_THRESHOLD_US)
     return {
@@ -420,9 +505,25 @@ def compute_metrics(dt_list: list[int]) -> dict[str, Any]:
         "p1_low_fps": round(1_000_000.0 / p99_dt, 2) if p99_dt > 0 else 0.0,
         "raw_p1_low_fps": round(1_000_000.0 / raw_p99, 2) if raw_p99 > 0 else 0.0,
         "p01_low_fps": round(1_000_000.0 / p999_dt, 2) if p999_dt > 0 else 0.0,
+        "raw_p01_low_fps": round(1_000_000.0 / raw_p999, 2) if raw_p999 > 0 else 0.0,
         "pct_locked": round((locked * 100.0) / len(pair_dt), 2),
         "drop_frames": drops,
-        "mean_dt_ms": round((total_us / n) / 1000.0, 3),
+        "mean_dt_ms": round(mean_us / 1000.0, 3),
+        "min_dt_ms": round(sorted_raw[0] / 1000.0, 3),
+        "p50_dt_ms": round(raw_p50 / 1000.0, 3),
+        "p95_dt_ms": round(raw_p95 / 1000.0, 3),
+        "p99_dt_ms": round(raw_p99 / 1000.0, 3),
+        "p999_dt_ms": round(raw_p999 / 1000.0, 3),
+        "max_dt_ms": round(sorted_raw[-1] / 1000.0, 3),
+        "p1_low_dt_ms": round(p99_dt / 1000.0, 3),
+        "p01_low_dt_ms": round(p999_dt / 1000.0, 3),
+        "dt_stddev_ms": round(dt_stddev_ms, 3),
+        "jitter_mean_ms": round(jitter_mean_ms, 3),
+        "jitter_p95_ms": round(jitter_p95_ms, 3),
+        "jitter_p99_ms": round(jitter_p99_ms, 3),
+        "jitter_max_ms": round(jitter_max_ms, 3),
+        "frametime_histogram_ms": _build_histogram(dt_list, FRAMETIME_BUCKETS_US),
+        "jitter_histogram_ms": _build_histogram(jitter_us, JITTER_BUCKETS_US),
     }
 
 
@@ -579,11 +680,41 @@ class ConsoleLogTailer:
         return events
 
 
-def write_json_atomic(path: Path, obj: Any) -> None:
+def _fsync_dir(dir_path: Path) -> None:
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def write_text_atomic(path: Path, text: str, mode: int | None = None) -> None:
+    """Atomically write UTF-8 text via PID+nonce temp file, fsync, and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def write_json_atomic(path: Path, obj: Any) -> None:
+    write_text_atomic(path, json.dumps(obj, indent=2) + "\n")
 
 
 def read_json_safe(path: Path, default: Any) -> Any:
@@ -593,6 +724,27 @@ def read_json_safe(path: Path, default: Any) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return default
+
+
+def validate_cvar_pair(name: str, value: str) -> tuple[str, str]:
+    """Validate a Quake Live cvar key/value pair against console-command injection."""
+    if not isinstance(name, str) or not CVAR_NAME_RE.match(name):
+        raise ValueError(f"Invalid Quake Live cvar name: {name!r}")
+    val_str = str(value)
+    if (
+        '"' in val_str
+        or ";" in val_str
+        or "\\" in val_str
+        or "//" in val_str
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val_str)
+    ):
+        raise ValueError(f"Unsafe characters in cvar value for {name}: {val_str!r}")
+    return name, val_str
+
+
+def sanitize_banner(banner: str) -> str:
+    clean = re.sub(r'[\r\n\x00";]+', " ", str(banner or "")).strip()
+    return clean[:200]
 
 
 def needs_vid_restart(prev_profile: Profile | None, next_profile: Profile) -> bool:
@@ -611,18 +763,95 @@ def write_apply_cfg(
     restart: bool,
 ) -> Path:
     cfg_path = baseq3_dir / "ql_tuner_apply.cfg"
-    tmp_path = baseq3_dir / ".ql_tuner_apply.cfg.tmp"
     lines = ["// Generated by ql-fps-tuner — safe to overwrite"]
     for k, v in cvars.items():
-        lines.append(f'seta {k} "{v}"')
+        ck, cv = validate_cvar_pair(k, v)
+        lines.append(f'seta {ck} "{cv}"')
     if cvars.get("r_enablePostProcess") == "1":
         lines.append('bind F9 "vstr vivid_cycle"')
-    lines.append(f"print {banner}")
+    lines.append(f"print {sanitize_banner(banner)}")
     if restart:
         lines.append("vid_restart")
-    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp_path, cfg_path)
+    write_text_atomic(cfg_path, "\n".join(lines) + "\n")
     return cfg_path
+
+
+def render_managed_cfg_block(profile: Profile) -> str:
+    """Render a marker-bounded managed Quake Live config block for a validated Profile."""
+    lines = [
+        MANAGED_CFG_BEGIN,
+        f"// Profile: {profile.id} (fidelity={profile.fidelity}) — {profile.label}",
+    ]
+    for k, v in profile.cvars.items():
+        ck, cv = validate_cvar_pair(k, v)
+        lines.append(f'seta {ck} "{cv}"')
+    if profile.cvars.get("r_enablePostProcess") == "1":
+        lines.append('bind F9 "vstr vivid_cycle"')
+    lines.append(MANAGED_CFG_END)
+    return "\n".join(lines)
+
+
+def write_managed_cfg_atomic(
+    cfg_path: Path,
+    profile: Profile,
+    backup: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Safely write back a Profile's cvars into a Quake Live `.cfg` file (e.g. `autoexec.cfg`):
+      - Validates every cvar name & value before touching disk
+      - Preserves all user lines outside the managed BEGIN/END markers verbatim
+      - Creates an atomic `.bak` backup of the existing file (if `backup=True`)
+      - Writes via temp file + fsync + os.replace (preserving existing file mode)
+    """
+    block = render_managed_cfg_block(profile)
+    existing_text = ""
+    orig_mode: int | None = None
+    if cfg_path.is_file():
+        orig_mode = cfg_path.stat().st_mode & 0o777
+        existing_text = cfg_path.read_text(encoding="utf-8", errors="ignore")
+
+    begin_count = existing_text.count(MANAGED_CFG_BEGIN)
+    end_count = existing_text.count(MANAGED_CFG_END)
+    begin_idx = existing_text.find(MANAGED_CFG_BEGIN)
+    end_idx = existing_text.find(MANAGED_CFG_END)
+    if begin_count != end_count or begin_count > 1 or (begin_count == 1 and end_idx <= begin_idx):
+        raise ValueError(
+            f"Unbalanced or corrupted ql-fps-tuner managed config markers in {cfg_path} "
+            f"(begin_count={begin_count}, end_count={end_count})"
+        )
+    if begin_count == 1:
+        after_end = end_idx + len(MANAGED_CFG_END)
+        new_text = existing_text[:begin_idx] + block + existing_text[after_end:]
+        if not new_text.endswith("\n"):
+            new_text += "\n"
+        operation = "updated_managed_block"
+    elif existing_text:
+        sep = "" if existing_text.endswith("\n\n") else ("\n" if existing_text.endswith("\n") else "\n\n")
+        new_text = existing_text + sep + block + "\n"
+        operation = "appended_managed_block"
+    else:
+        new_text = block + "\n"
+        operation = "created_cfg"
+
+    sha256 = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
+    backup_path: Path | None = None
+
+    if not dry_run:
+        if backup and cfg_path.is_file():
+            backup_path = cfg_path.with_name(f"{cfg_path.name}.bak")
+            write_text_atomic(backup_path, existing_text, mode=orig_mode)
+        write_text_atomic(cfg_path, new_text, mode=orig_mode)
+
+    return {
+        "path": str(cfg_path),
+        "backup_path": str(backup_path) if backup_path else None,
+        "operation": operation,
+        "dry_run": bool(dry_run),
+        "profile_id": profile.id,
+        "cvars_written": len(profile.cvars),
+        "sha256": sha256,
+    }
 
 
 def trigger_kp_minus(hold_ms: int = 45) -> bool:
@@ -931,9 +1160,18 @@ def run_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status() -> int:
+def cmd_status(as_json: bool = False) -> int:
     live = read_json_safe(LIVE_PATH, {})
     state = read_json_safe(STATE_PATH, default_state())
+    if as_json:
+        print(json.dumps({
+            "tool": "ql-fps-tuner",
+            "version": APP_VERSION,
+            "has_live_snapshot": bool(live),
+            "state": state,
+            "live": live or None,
+        }, indent=2))
+        return 0 if live else 1
     if not live:
         print("ql-fps-tuner has no live snapshot yet (start ql-fps-tuner.service).")
         return 1
@@ -947,11 +1185,13 @@ def cmd_status() -> int:
     print(f"OpenGL Shim    : {'CONNECTED' if t.get('connected') else 'NOT ATTACHED'} (pid={t.get('pid')}, backend={t.get('backend')})")
     print(
         f"Live 3s Window : avg={w.get('avg_fps', 0):.1f} FPS | 1%low={w.get('p1_low_fps', 0):.1f} | "
-        f"0.1%low={w.get('p01_low_fps', 0):.1f} | @250={w.get('pct_locked', 0):.1f}% | drops={w.get('drop_frames', 0)}"
+        f"0.1%low={w.get('p01_low_fps', 0):.1f} | @250={w.get('pct_locked', 0):.1f}% | "
+        f"p99={w.get('p99_dt_ms', 0):.2f}ms | jitter_p99={w.get('jitter_p99_ms', 0):.2f}ms | drops={w.get('drop_frames', 0)}"
     )
     print(
         f"Current Round  : frames={r.get('frames', 0)} | avg={r.get('avg_fps', 0):.1f} | "
-        f"1%low={r.get('p1_low_fps', 0):.1f} | @250={r.get('pct_locked', 0):.1f}% | combat={live.get('combat_seen')}"
+        f"1%low={r.get('p1_low_fps', 0):.1f} | 0.1%low={r.get('p01_low_fps', 0):.1f} | "
+        f"@250={r.get('pct_locked', 0):.1f}% | jitter_p99={r.get('jitter_p99_ms', 0):.2f}ms | combat={live.get('combat_seen')}"
     )
     if live.get("gpu_sm_latest") is not None:
         print(f"GPU Load       : {live['gpu_sm_latest']:.0f}% SM | {live.get('gpu_w_latest', 0):.0f} W")
@@ -960,25 +1200,27 @@ def cmd_status() -> int:
     return 0
 
 
-def cmd_report() -> int:
+def cmd_report(as_json: bool = False) -> int:
     state = read_json_safe(STATE_PATH, default_state())
     stats = state.get("stats", {})
-    if not stats:
-        print("No completed rounds recorded yet.")
-        return 0
     rec_id = state.get("recommended_profile")
-    print(f"{'PROFILE':24s} {'FID':>3s} {'RNDS':>4s} {'PASS':>4s} {'AVG FPS':>8s} {'1% LOW':>8s} {'0.1% LOW':>8s} {'@250%':>7s} {'VERDICT'}")
-    print("-" * 82)
+    rows = []
     for p in PROFILES:
         st = stats.get(p.id)
         if not st or st["rounds"] == 0:
-            print(f"{p.id:24s} {p.fidelity:3d} {0:4d} {0:4d} {'-':>8s} {'-':>8s} {'-':>8s} {'-':>7s} UNTESTED")
+            rows.append({
+                "profile": p.id,
+                "fidelity": p.fidelity,
+                "rounds": 0,
+                "passes": 0,
+                "avg_fps": None,
+                "p1_low_fps": None,
+                "p01_low_fps": None,
+                "pct_locked": None,
+                "verdict": "UNTESTED",
+            })
             continue
         rnds = st["rounds"]
-        avg_fps = st["avg_fps_sum"] / rnds
-        p1 = st["p1_low_sum"] / rnds
-        p01 = st["p01_low_sum"] / rnds
-        lck = st["locked_sum"] / rnds
         if p.id == rec_id:
             verdict = "OPTIMAL (LOCKED)"
         elif st["passes"] > 0 and st["fails"] == 0:
@@ -987,7 +1229,40 @@ def cmd_report() -> int:
             verdict = "MIXED"
         else:
             verdict = "FAIL"
-        print(f"{p.id:24s} {p.fidelity:3d} {rnds:4d} {st['passes']:4d} {avg_fps:8.1f} {p1:8.1f} {p01:8.1f} {lck:6.1f}% {verdict}")
+        rows.append({
+            "profile": p.id,
+            "fidelity": p.fidelity,
+            "rounds": rnds,
+            "passes": st["passes"],
+            "avg_fps": round(st["avg_fps_sum"] / rnds, 2),
+            "p1_low_fps": round(st["p1_low_sum"] / rnds, 2),
+            "p01_low_fps": round(st["p01_low_sum"] / rnds, 2),
+            "pct_locked": round(st["locked_sum"] / rnds, 2),
+            "verdict": verdict,
+        })
+
+    if as_json:
+        print(json.dumps({
+            "tool": "ql-fps-tuner",
+            "version": APP_VERSION,
+            "recommended_profile": rec_id,
+            "profiles": rows,
+        }, indent=2))
+        return 0
+
+    if not stats:
+        print("No completed rounds recorded yet.")
+        return 0
+    print(f"{'PROFILE':24s} {'FID':>3s} {'RNDS':>4s} {'PASS':>4s} {'AVG FPS':>8s} {'1% LOW':>8s} {'0.1% LOW':>8s} {'@250%':>7s} {'VERDICT'}")
+    print("-" * 82)
+    for r in rows:
+        if r["rounds"] == 0:
+            print(f"{r['profile']:24s} {r['fidelity']:3d} {0:4d} {0:4d} {'-':>8s} {'-':>8s} {'-':>8s} {'-':>7s} UNTESTED")
+        else:
+            print(
+                f"{r['profile']:24s} {r['fidelity']:3d} {r['rounds']:4d} {r['passes']:4d} "
+                f"{r['avg_fps']:8.1f} {r['p1_low_fps']:8.1f} {r['p01_low_fps']:8.1f} {r['pct_locked']:6.1f}% {r['verdict']}"
+            )
     return 0
 
 
@@ -1006,7 +1281,17 @@ def cmd_mode(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_profiles() -> int:
+def cmd_profiles(as_json: bool = False) -> int:
+    if as_json:
+        print(json.dumps({
+            "tool": "ql-fps-tuner",
+            "version": APP_VERSION,
+            "profiles": [
+                {"id": p.id, "fidelity": p.fidelity, "label": p.label, "cvars": p.cvars}
+                for p in PROFILES
+            ],
+        }, indent=2))
+        return 0
     for p in PROFILES:
         c = p.cvars
         print(
@@ -1017,37 +1302,235 @@ def cmd_profiles() -> int:
     return 0
 
 
+def cmd_inspect(telemetry_file: Path, as_json: bool = False) -> int:
+    def _fail(msg: str) -> int:
+        if as_json:
+            print(json.dumps({
+                "ok": False,
+                "tool": "ql-fps-tuner",
+                "version": APP_VERSION,
+                "telemetry_path": str(telemetry_file),
+                "error": msg,
+            }, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
+    if not telemetry_file.is_file():
+        return _fail(f"Telemetry file not found: {telemetry_file}")
+    reader = TelemetryReader(telemetry_file)
+    try:
+        if not reader._ensure_open() or reader._mm is None:
+            return _fail(f"Invalid or unreadable telemetry file: {telemetry_file}")
+        hdr_bytes = reader._mm[:HEADER_SIZE]
+        magic, ver, pid, bmask, write_idx, _start_ns, _last_ns, rsize = struct.unpack("<IIIIQQQI", hdr_bytes[:44])
+        if magic != MAGIC or ver != VERSION or rsize != RING_SIZE:
+            return _fail(f"Corrupt QLFT header in {telemetry_file}")
+        count = min(write_idx, RING_SIZE)
+        start = write_idx - count
+        dts: list[int] = []
+        for idx in range(start, write_idx):
+            off = HEADER_SIZE + (idx % RING_SIZE) * SAMPLE_SIZE
+            _ts_ns, dt_us, _bk = struct.unpack("<QII", reader._mm[off : off + SAMPLE_SIZE])
+            if 500 <= dt_us <= 50000:
+                dts.append(dt_us)
+        metrics = compute_metrics(dts)
+    finally:
+        reader.close()
+
+    report = {
+        "ok": True,
+        "tool": "ql-fps-tuner",
+        "version": APP_VERSION,
+        "telemetry_path": str(telemetry_file),
+        "pid": pid,
+        "backend_mask": bmask,
+        "write_idx": write_idx,
+        "metrics": metrics,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"Telemetry {telemetry_file} (pid={pid}, frames={metrics['frames']}): "
+            f"avg={metrics['avg_fps']:.1f} FPS | 1%low={metrics['p1_low_fps']:.1f} (raw {metrics['raw_p1_low_fps']:.1f}) | "
+            f"0.1%low={metrics['p01_low_fps']:.1f} (raw {metrics['raw_p01_low_fps']:.1f}) | "
+            f"p99={metrics['p99_dt_ms']:.3f}ms | p99.9={metrics['p999_dt_ms']:.3f}ms | "
+            f"jitter_p99={metrics['jitter_p99_ms']:.3f}ms"
+        )
+    return 0
+
+
+def cmd_apply_cfg(args: argparse.Namespace) -> int:
+    if args.profile not in PROFILE_MAP:
+        print(f"Unknown profile '{args.profile}'. Valid profiles: {', '.join(PROFILE_MAP)}", file=sys.stderr)
+        return 2
+    profile = PROFILE_MAP[args.profile]
+    if args.cfg_file:
+        cfg_path = Path(args.cfg_file).expanduser()
+    else:
+        baseq3_dir = discover_baseq3_dir(args.baseq3_dir)
+        if baseq3_dir is None:
+            print("Could not find Quake Live baseq3 directory. Pass --cfg-file or --baseq3-dir.", file=sys.stderr)
+            return 2
+        cfg_path = baseq3_dir / "autoexec.cfg"
+
+    try:
+        result = write_managed_cfg_atomic(
+            cfg_path=cfg_path,
+            profile=profile,
+            backup=not args.no_backup,
+            dry_run=bool(args.dry_run),
+        )
+    except ValueError as exc:
+        if args.as_json:
+            print(json.dumps({"ok": False, "error": str(exc), "path": str(cfg_path)}, indent=2))
+        else:
+            print(f"Refusing config write-back: {exc}", file=sys.stderr)
+        return 1
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        prefix = "[DRY-RUN] " if args.dry_run else ""
+        print(f"{prefix}{result['operation']}: {result['path']} ({result['cvars_written']} cvars, sha256={result['sha256'][:12]})")
+        if result["backup_path"]:
+            print(f"Backup saved: {result['backup_path']}")
+    return 0
+
+
+def cmd_self_test(c_tool: str | None = None, as_json: bool = False) -> int:
+    """Run Python metric/config invariants and optional C `ql-frametime-tool --self-test`."""
+    # 1. Deterministic 1% / 0.1% percentile + jitter histogram verification
+    sample_dts = [10000 if (i % 400) == 399 else (6000 if (i % 80) == 79 else 4000) for i in range(4000)]
+    m = compute_metrics(sample_dts)
+    ft_sum = sum(b["count"] for b in m["frametime_histogram_ms"])
+    jit_sum = sum(b["count"] for b in m["jitter_histogram_ms"])
+    py_metrics_ok = (
+        m["frames"] == 4000
+        and ft_sum == 4000
+        and jit_sum == 3999
+        and m["p50_dt_ms"] == 4.0
+        and m["p99_dt_ms"] == 6.0
+        and m["p999_dt_ms"] == 10.0
+        and m["jitter_p99_ms"] >= 2.0
+    )
+
+    # 2. Validate every built-in Profile cvar against injection rules
+    profiles_ok = True
+    try:
+        for prof in PROFILES:
+            for k, v in prof.cvars.items():
+                validate_cvar_pair(k, v)
+    except ValueError:
+        profiles_ok = False
+
+    # 3. Optional C binary --self-test
+    c_bin = c_tool
+    if not c_bin:
+        local_cand = Path(__file__).resolve().parent / "build" / "ql-frametime-tool"
+        if local_cand.is_file() and os.access(local_cand, os.X_OK):
+            c_bin = str(local_cand)
+        else:
+            c_bin = shutil.which("ql-frametime-tool")
+
+    c_checked = False
+    c_ok = True
+    c_report = None
+    if c_bin and os.path.isfile(c_bin):
+        c_checked = True
+        cmd = [c_bin, "--self-test", "--json"]
+        so_cand = Path(c_bin).parent / "lib64" / "libql_frametime.so"
+        if so_cand.is_file():
+            cmd.extend(["--so", str(so_cand)])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        c_ok = res.returncode == 0
+        try:
+            c_report = json.loads(res.stdout)
+        except Exception:
+            c_report = {"raw_stdout": res.stdout.strip(), "raw_stderr": res.stderr.strip()}
+
+    overall_ok = py_metrics_ok and profiles_ok and c_ok
+    payload = {
+        "tool": "ql-fps-tuner",
+        "version": APP_VERSION,
+        "passed": overall_ok,
+        "checks": {
+            "python_metrics_and_histograms": py_metrics_ok,
+            "profile_cvars_valid": profiles_ok,
+            "c_tool_checked": c_checked,
+            "c_tool_passed": c_ok,
+        },
+        "c_self_test": c_report,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"ql-fps-tuner v{APP_VERSION} self-test: {'PASS' if overall_ok else 'FAIL'}")
+        print(f"  [{'OK' if py_metrics_ok else 'FAIL'}] Python 1%/0.1% percentile & jitter histogram invariants")
+        print(f"  [{'OK' if profiles_ok else 'FAIL'}] Built-in profile cvar validation ({len(PROFILES)} profiles)")
+        if c_checked:
+            print(f"  [{'OK' if c_ok else 'FAIL'}] C binary self-test ({c_bin})")
+    return 0 if overall_ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Quake Live live OpenGL frame-time telemetry & round-by-round FPS tuner.")
+    parser.add_argument("--version", action="version", version=f"ql-fps-tuner {APP_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_daemon = sub.add_parser("daemon", help="Run background telemetry and round-by-round tuning daemon")
     p_daemon.add_argument("--baseq3-dir", default=None, help="Path to Quake Live baseq3 directory")
 
-    sub.add_parser("status", help="Show live FPS, 1%% low, and current round telemetry")
-    sub.add_parser("report", help="Print ranked comparison table across tested profiles")
+    p_status = sub.add_parser("status", help="Show live FPS, 1%% / 0.1%% low, jitter, and current round telemetry")
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+
+    p_report = sub.add_parser("report", help="Print ranked comparison table across tested profiles")
+    p_report.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
 
     p_mode = sub.add_parser("mode", help="Switch tuner mode (explore, monitor, lock, reset)")
     p_mode.add_argument("mode_name", choices=["explore", "monitor", "lock", "reset"])
     p_mode.add_argument("profile", nargs="?", default=None, help="Optional profile ID when locking/exploring")
     p_mode.add_argument("--force-restart", action="store_true", help="Force vid_restart when applying profile")
 
-    sub.add_parser("profiles", help="List available fidelity tiers and their cvars")
+    p_prof = sub.add_parser("profiles", help="List available fidelity tiers and their cvars")
+    p_prof.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+
+    p_apply = sub.add_parser("apply-cfg", help="Safely write a profile's managed cvar block atomically into a .cfg file")
+    p_apply.add_argument("profile", help="Profile ID to persist")
+    p_apply.add_argument("--cfg-file", default=None, help="Explicit target .cfg path (defaults to <baseq3>/autoexec.cfg)")
+    p_apply.add_argument("--baseq3-dir", default=None, help="Quake Live baseq3 directory when --cfg-file is omitted")
+    p_apply.add_argument("--no-backup", action="store_true", help="Skip creating .bak backup before overwriting")
+    p_apply.add_argument("--dry-run", action="store_true", help="Preview atomic write without modifying disk")
+    p_apply.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+
+    p_insp = sub.add_parser("inspect", help="Inspect a telemetry.bin ring buffer and report percentiles & jitter histograms")
+    p_insp.add_argument("telemetry_file", nargs="?", default=str(TELEMETRY_PATH), help="Path to telemetry.bin")
+    p_insp.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+
+    p_st = sub.add_parser("self-test", help="Run isolated Python + C ring-buffer & percentile self-test")
+    p_st.add_argument("--c-tool", default=None, help="Path to ql-frametime-tool binary")
+    p_st.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
     return parser
 
 
-def main() -> int:
-    args = build_parser().parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.command == "daemon":
         return run_daemon(args)
     if args.command == "status":
-        return cmd_status()
+        return cmd_status(as_json=args.as_json)
     if args.command == "report":
-        return cmd_report()
+        return cmd_report(as_json=args.as_json)
     if args.command == "mode":
         return cmd_mode(args)
     if args.command == "profiles":
-        return cmd_profiles()
+        return cmd_profiles(as_json=args.as_json)
+    if args.command == "apply-cfg":
+        return cmd_apply_cfg(args)
+    if args.command == "inspect":
+        return cmd_inspect(Path(args.telemetry_file).expanduser(), as_json=args.as_json)
+    if args.command == "self-test":
+        return cmd_self_test(c_tool=args.c_tool, as_json=args.as_json)
     return 1
 
 
